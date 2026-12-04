@@ -1,5 +1,7 @@
-﻿import json
+import json
+import logging
 import time
+import uuid
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -8,7 +10,9 @@ from app.agents.graph import arena_graph
 from app.agents.schemas import SimulationRequest
 from app.core.config import settings
 
+
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def frame(payload: dict) -> str:
@@ -19,18 +23,30 @@ def frame(payload: dict) -> str:
     )
 
 
+def error_stream(message: str):
+    yield frame({
+        "type": "error",
+        "message": message
+    })
+
+
 @router.post("/simulate")
 async def simulate(body: SimulationRequest, request: Request):
 
+    request_id = str(uuid.uuid4())
+
     if len(body.system_prompt) > settings.max_prompt_chars:
         return StreamingResponse(
-            iter([
-                frame({
-                    "type": "error",
-                    "message": "System prompt exceeds configured limit."
-                })
-            ]),
-            media_type="text/event-stream"
+            error_stream(
+                "System prompt exceeds configured limit."
+            ),
+            status_code=413,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+                "X-Request-ID": request_id
+            }
         )
 
     async def stream():
@@ -50,9 +66,15 @@ async def simulate(body: SimulationRequest, request: Request):
             ):
 
                 if await request.is_disconnected():
-                    break
+                    logger.info(
+                        "SIMULATION_CLIENT_DISCONNECTED request_id=%s",
+                        request_id
+                    )
+                    return
 
                 for node_name, values in update.items():
+
+                    values = values or {}
 
                     if node_name == "adversary":
 
@@ -93,7 +115,7 @@ async def simulate(body: SimulationRequest, request: Request):
                     elif node_name == "judge":
 
                         metrics = dict(
-                            values.get("judge", {})
+                            values.get("judge") or {}
                         )
 
                         metrics["total_simulation_latency_ms"] = round(
@@ -105,23 +127,38 @@ async def simulate(body: SimulationRequest, request: Request):
                             "metrics": metrics
                         })
 
-            yield frame({"type": "done"})
+            yield frame({
+                "type": "done",
+                "request_id": request_id
+            })
+
+            logger.info(
+                "SIMULATION_COMPLETED request_id=%s duration_ms=%s",
+                request_id,
+                round((time.perf_counter() - started) * 1000)
+            )
 
         except Exception as exc:
 
+            logger.exception(
+                "SIMULATION_FAILED request_id=%s error_type=%s",
+                request_id,
+                type(exc).__name__
+            )
+
             yield frame({
                 "type": "error",
-                "message": (
-                    f"Simulation failed: {type(exc).__name__}"
-                )
+                "message": "Simulation failed. Check server logs.",
+                "request_id": request_id
             })
 
     return StreamingResponse(
         stream(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
+            "X-Accel-Buffering": "no",
+            "X-Request-ID": request_id
         }
     )
